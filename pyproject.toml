@@ -1,0 +1,21 @@
+[project]
+name = "pubmed-auditor"
+version = "0.1.0"
+description = "Search PubMed or upload a PDF and get a source-checked statistical and clinical summary of each paper."
+readme = "README.md"
+authors = [
+    { name = "SujeethHR" }
+]
+requires-python = ">=3.12"
+# Keep in step with requirements.txt, which pip and Streamlit Community Cloud use.
+dependencies = [
+    "streamlit>=1.69,<2",
+    "openai>=3.76,<4",
+    "pydantic>=2.13,<3",
+    "PyMuPDF>=2.3,<3",
+    "requests>=2.34,<3",
+    "python-dotenv>=1.1,<2",
+]
+
+[dependency-groups]
+dev = ["pytest"]
