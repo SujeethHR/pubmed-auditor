@@ -1,0 +1,3 @@
+to include an option where I can directly put the link of the article
+
+to include a section where, the document is analysed for their statistical consideration and what is analysed with what statistical method

@@ -1,6 +1,7 @@
 """PubMed Auditor: single-page Streamlit interface."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import requests
 import streamlit as st
@@ -9,12 +10,23 @@ from openai import OpenAIError
 
 from auditor import report as rpt
 from auditor.config import load_provider, provider_names
+from auditor.export import to_pdf, to_word
+from auditor.link import pubmed_term
 from auditor.llm import audit
 from auditor.pdf import extract_text
-from auditor.pubmed import Article, search
+from auditor.pmc import fetch_full_text
+from auditor.pubmed import Article, find_article, search
 
 PRESET_TERMS = ['"noninvasive prenatal testing"', "single-gene cfDNA", "fetal RHD genotyping"]
 DATE_RANGES = {"Last 30 days": 30, "Last 90 days": 90, "Last 180 days": 180, "Last year": 365}
+ABSTRACT_ONLY = "abstract only"
+WORD_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+EXPORTS = (
+    ("Word", to_word, "docx", WORD_TYPE),
+    ("PDF", to_pdf, "pdf", "application/pdf"),
+    ("Markdown", rpt.to_markdown, "md", "text/markdown"),
+    ("CSV", rpt.to_csv, "csv", "text/csv"),
+)
 EXPECTED_ERRORS = (requests.RequestException, OpenAIError, ValueError, RuntimeError)
 
 
@@ -36,9 +48,11 @@ def main() -> None:
     st.title("PubMed Auditor")
     st.caption("Find recent papers, extract the statistics, and recompute them from the printed counts.")
 
-    pubmed_tab, pdf_tab = st.tabs(["PubMed articles", "Upload a PDF"])
+    pubmed_tab, link_tab, pdf_tab = st.tabs(["PubMed articles", "Article link", "Upload a PDF"])
     with pubmed_tab:
         render_pubmed(settings)
+    with link_tab:
+        render_link(settings)
     with pdf_tab:
         render_pdf(settings)
     if st.session_state.reports:
@@ -84,7 +98,13 @@ def render_pubmed(settings: Settings) -> None:
     with st.container(height=560):
         selected = [article for article in result.articles if render_article(article)]
     if st.button(f"Audit selected ({len(selected)})", type="primary", disabled=not selected):
-        run_audits([source_from_article(article) for article in selected], settings)
+        try:
+            with st.spinner("Fetching full text"):
+                sources = [source_from_article(article) for article in selected]
+        except EXPECTED_ERRORS as error:
+            st.error(str(error))
+            return
+        run_audits(sources, settings)
 
 
 def render_article(article: Article) -> bool:
@@ -100,6 +120,24 @@ def render_article(article: Article) -> bool:
         with st.expander("Abstract"):
             st.write(escape(article.abstract))
     return ticked
+
+
+def render_link(settings: Settings) -> None:
+    st.caption(
+        "Paste a PubMed, PubMed Central, DOI or publisher link. "
+        "The full text is audited when PubMed Central shares it, otherwise the abstract."
+    )
+    link = st.text_input("Article link", placeholder="https://doi.org/10.1056/NEJMoa1407349")
+    if st.button("Audit link", type="primary"):
+        try:
+            with st.spinner("Finding the article"):
+                source = source_from_article(find_article(pubmed_term(link)))
+        except EXPECTED_ERRORS as error:
+            st.error(str(error))
+            return
+        if source.scope == ABSTRACT_ONLY:
+            st.warning("Only the abstract is available for this article. Upload the PDF to audit its full methods.")
+        run_audits([source], settings)
 
 
 def render_pdf(settings: Settings) -> None:
@@ -147,56 +185,49 @@ def run_audits(sources: list[rpt.Source], settings: Settings) -> None:
 
 
 def source_from_article(article: Article) -> rpt.Source:
+    """Use the full text when PubMed Central shares it, otherwise the abstract."""
     citation = f"{short_authors(article.authors)}. {article.journal}. {article.published}."
-    return rpt.Source(article.title, citation, article.url, "abstract only", article.abstract)
+    if article.retracted:
+        citation = f"RETRACTED PUBLICATION. {citation}"
+    full_text = fetch_full_text(article.pmcid) if article.pmcid else ""
+    if not (full_text or article.abstract):
+        raise ValueError(f"PubMed has no abstract or full text for '{article.title}'. Upload the PDF.")
+    scope = "PubMed Central full text" if full_text else ABSTRACT_ONLY
+    text = f"{article.abstract}\n\n{full_text}".strip()
+    return rpt.Source(article.title, citation, article.url, scope, text)
 
 
 def render_reports(reports: list[rpt.Report]) -> None:
     st.divider()
     st.header(f"Audits ({len(reports)})")
-    markdown, csv, clear, _ = st.columns([1, 1, 1, 3])
-    markdown.download_button(
-        "Export Markdown", rpt.to_markdown(reports), "pubmed_audits.md", "text/markdown", width="stretch"
-    )
-    csv.download_button("Export CSV", rpt.to_csv(reports), "pubmed_audits.csv", "text/csv", width="stretch")
+    *export_columns, clear = st.columns(len(EXPORTS) + 1)
+    for column, (label, export, extension, mime) in zip(export_columns, EXPORTS):
+        # Passing a function builds the file only when the button is clicked.
+        column.download_button(
+            f"Export {label}", partial(export, reports), f"pubmed_audits.{extension}", mime, width="stretch"
+        )
     clear.button("Clear audits", on_click=st.session_state.reports.clear, width="stretch")
     for report in reversed(reports):
         render_report(report)
 
 
 def render_report(report: rpt.Report) -> None:
-    study = report.audit.study
     with st.container(border=True):
         st.subheader(escape(report.source.title))
-        st.caption(f"Audited from {report.source.scope} with {report.model}. {report.source.url}")
+        for line in rpt.source_lines(report):
+            st.caption(line if line == report.source.url else escape(line))
+        for section in rpt.sections(report):
+            render_section(section)
 
-        st.markdown("**Clinical takeaway**")
-        st.markdown(bullets(rpt.takeaways(report)))
 
-        st.markdown("**Study design and cohort**")
-        st.markdown(
-            bullets(
-                [
-                    f"Design: {study.design}",
-                    f"Sample size (N): {rpt.sample_size(report)}",
-                    f"Population: {study.population_type}. {study.population_detail}",
-                    f"Follow-up and attrition: {study.follow_up or rpt.NOT_REPORTED}",
-                ]
-            )
-        )
-
-        st.markdown("**Key metrics**")
-        render_table(rpt.metric_rows(report))
-
-        st.markdown("**Recomputed from printed counts**")
-        recomputed = rpt.recomputed_rows(report)
-        if recomputed:
-            render_table(recomputed)
-        else:
-            st.caption(rpt.NO_COUNTS)
-
-        st.markdown("**Methodological caveats**")
-        st.markdown(bullets(rpt.caveats(report)))
+def render_section(section: rpt.Section) -> None:
+    st.markdown(f"**{section.heading}**")
+    if section.bullets:
+        st.markdown(bullets(section.bullets))
+    if section.rows:
+        render_table(section.rows)
+    if section.note:
+        st.caption(section.note)
 
 
 def render_table(rows: list[dict[str, str]]) -> None:

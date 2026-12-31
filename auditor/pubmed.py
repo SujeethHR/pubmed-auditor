@@ -22,6 +22,7 @@ class Article:
     published: str
     abstract: str
     retracted: bool
+    pmcid: str  # Empty when the article is not in PubMed Central.
 
     @property
     def url(self) -> str:
@@ -48,8 +49,17 @@ def search(terms: list[str], days: int, limit: int) -> SearchResult:
     return SearchResult(total=total, articles=articles)
 
 
-def _find_pmids(query: str, days: int, limit: int) -> tuple[int, list[str]]:
-    response = _get(
+def find_article(term: str) -> Article:
+    """Return the one article that a query for an article ID matches."""
+    total, pmids = _find_pmids(term, days=None, limit=1)
+    articles = _fetch_articles(pmids) if total == 1 else []
+    if not articles:
+        raise ValueError(f"PubMed has no single article for {term}. Check the link, or upload the PDF.")
+    return articles[0]
+
+
+def _find_pmids(query: str, days: int | None, limit: int) -> tuple[int, list[str]]:
+    response = get_eutils(
         "esearch.fcgi",
         term=query,
         datetype="pdat",
@@ -65,10 +75,11 @@ def _find_pmids(query: str, days: int, limit: int) -> tuple[int, list[str]]:
 
 
 def _fetch_articles(pmids: list[str]) -> list[Article]:
-    return parse_articles(_get("efetch.fcgi", id=",".join(pmids), retmode="xml").content)
+    return parse_articles(get_eutils("efetch.fcgi", id=",".join(pmids), retmode="xml").content)
 
 
-def _get(endpoint: str, **params) -> requests.Response:
+def get_eutils(endpoint: str, **params) -> requests.Response:
+    """Call E-utilities. The database is PubMed unless `db` says otherwise."""
     with requests.Session() as session:
         session.mount(EUTILS, HTTPAdapter(max_retries=RATE_LIMIT_RETRY))
         response = session.get(
@@ -96,6 +107,7 @@ def _parse_article(node: ET.Element) -> Article:
         published=_published(article),
         abstract=_abstract(article),
         retracted="Retracted Publication" in types,
+        pmcid=_text(node.find("PubmedData/ArticleIdList/ArticleId[@IdType='pmc']")),
     )
 
 

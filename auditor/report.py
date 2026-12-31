@@ -1,19 +1,38 @@
-"""One audited paper, and its Markdown and CSV exports."""
+"""One audited paper, its sections, and the Markdown and CSV exports."""
 
 import csv
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from auditor.recompute import FORMULAS, Proportion, agrees, recompute
-from auditor.schema import METRIC_NAMES, DiagnosticCounts, Metric, PaperAudit
-from auditor.verify import count_is_verified, metric_is_verified, sample_size_is_verified
+from auditor.schema import (
+    DESIGN_TOPICS,
+    METRIC_NAMES,
+    STATISTICAL_TOPICS,
+    DesignDetail,
+    DiagnosticCounts,
+    Endpoint,
+    Metric,
+    PaperAudit,
+    StatisticalConsideration,
+)
+from auditor.verify import (
+    count_is_verified,
+    detail_is_verified,
+    endpoint_is_verified,
+    method_is_verified,
+    metric_is_verified,
+    sample_size_is_verified,
+)
 
 NOT_REPORTED = "Not reported"
 VERIFIED = "Number found in source"
+QUOTED = "Quote found in source"
 UNVERIFIED = "CHECK MANUALLY"
 AGREES = "Agrees"
 DIFFERS = "DIFFERS"
 NO_COUNTS = "Not enough counts printed to recompute any metric."
+NO_METHODS = "No statistical method is named in this text."
 
 
 @dataclass(frozen=True)
@@ -32,6 +51,44 @@ class Report:
     source: Source
     model: str
     audit: PaperAudit
+
+
+@dataclass(frozen=True)
+class Section:
+    """One part of an audit. The app and every document export draw these in order."""
+
+    heading: str
+    bullets: list[str] = field(default_factory=list)
+    rows: list[dict[str, str]] = field(default_factory=list)
+    note: str = ""  # Shown when there is nothing to list.
+
+
+def source_lines(report: Report) -> list[str]:
+    source = report.source
+    lines = [source.citation, source.url, f"Audited from: {source.scope}. Model: {report.model}."]
+    return [line for line in lines if line]
+
+
+def sections(report: Report) -> list[Section]:
+    study = report.audit.study
+    cohort = [
+        f"Design: {study.design}",
+        f"Sample size (N): {sample_size(report)}",
+        f"Population: {study.population_type}. {study.population_detail}",
+        f"Follow-up and attrition: {study.follow_up or NOT_REPORTED}",
+    ]
+    methods = method_rows(report)
+    recomputed = recomputed_rows(report)
+    return [
+        Section("Clinical takeaway", bullets=takeaways(report)),
+        Section("Study design and cohort", bullets=cohort, rows=design_rows(report)),
+        Section("Study endpoints", rows=endpoint_rows(report)),
+        Section("Statistical considerations", rows=consideration_rows(report)),
+        Section("What was analysed, and how", rows=methods, note="" if methods else NO_METHODS),
+        Section("Key metrics", rows=metric_rows(report)),
+        Section("Recomputed from printed counts", rows=recomputed, note="" if recomputed else NO_COUNTS),
+        Section("Methodological caveats", bullets=caveats(report)),
+    ]
 
 
 def sample_size(report: Report) -> str:
@@ -59,6 +116,36 @@ def recomputed_rows(report: Report) -> list[dict[str, str]]:
     return rows
 
 
+def design_rows(report: Report) -> list[dict[str, str]]:
+    return _topic_rows(DESIGN_TOPICS, report.audit.design_details, report.source.text)
+
+
+def endpoint_rows(report: Report) -> list[dict[str, str]]:
+    """Every stated endpoint, plus a row saying so when no primary endpoint is stated."""
+    endpoints = report.audit.endpoints
+    rows = [_endpoint_row(item, report.source.text) for item in endpoints]
+    if any(item.role == "Primary" for item in endpoints):
+        return rows
+    return [_missing_primary_endpoint(), *rows]
+
+
+def consideration_rows(report: Report) -> list[dict[str, str]]:
+    return _topic_rows(STATISTICAL_TOPICS, report.audit.statistical_considerations, report.source.text)
+
+
+def method_rows(report: Report) -> list[dict[str, str]]:
+    """What was analysed, and with which statistical method."""
+    return [
+        {
+            "What was analysed": item.analysed,
+            "Statistical method": item.method,
+            "Source check": _label(method_is_verified(item, report.source.text), QUOTED),
+            "Source quote": item.source_quote,
+        }
+        for item in report.audit.statistical_methods
+    ]
+
+
 def caveats(report: Report) -> list[str]:
     found = [report.audit.primary_caveat, report.audit.secondary_caveat]
     return [f"{caveat.category}: {caveat.explanation}" for caveat in found if caveat]
@@ -83,8 +170,51 @@ def to_csv(reports: list[Report]) -> bytes:
     return buffer.getvalue().encode("utf-8-sig")
 
 
-def _label(verified: bool) -> str:
-    return VERIFIED if verified else UNVERIFIED
+def _label(verified: bool, passed: str = VERIFIED) -> str:
+    return passed if verified else UNVERIFIED
+
+
+def _topic_rows(
+    topics: tuple[str, ...], items: list[DesignDetail] | list[StatisticalConsideration], text: str
+) -> list[dict[str, str]]:
+    """One row per reported topic, plus a row for each topic the text leaves out."""
+    rows = []
+    for topic in topics:
+        rows += [_topic_row(item, text) for item in items if item.topic == topic] or [_missing_topic(topic)]
+    return rows
+
+
+def _topic_row(item: DesignDetail | StatisticalConsideration, text: str) -> dict[str, str]:
+    return {
+        "Topic": item.topic,
+        "Detail": item.detail,
+        "Source check": _label(detail_is_verified(item, text), QUOTED),
+        "Source quote": item.source_quote,
+    }
+
+
+def _missing_topic(topic: str) -> dict[str, str]:
+    return {"Topic": topic, "Detail": NOT_REPORTED, "Source check": "", "Source quote": ""}
+
+
+def _endpoint_row(item: Endpoint, text: str) -> dict[str, str]:
+    return {
+        "Role": item.role,
+        "Endpoint": item.endpoint,
+        "How and when measured": item.measurement or NOT_REPORTED,
+        "Source check": _label(endpoint_is_verified(item, text), QUOTED),
+        "Source quote": item.source_quote,
+    }
+
+
+def _missing_primary_endpoint() -> dict[str, str]:
+    return {
+        "Role": "Primary",
+        "Endpoint": NOT_REPORTED,
+        "How and when measured": "",
+        "Source check": "",
+        "Source quote": "",
+    }
 
 
 def _metric_row(metric: Metric, text: str) -> dict[str, str]:
@@ -172,39 +302,16 @@ def _missing_row(name: str) -> dict[str, str]:
 
 
 def _markdown_section(report: Report) -> str:
-    source, study = report.source, report.audit.study
-    recomputed = recomputed_rows(report)
-    lines = [
-        f"# {source.title}",
-        "",
-        *(line for line in (source.citation, source.url) if line),
-        "",
-        f"Audited from: {source.scope}. Model: {report.model}.",
-        "",
-        "## Study design and cohort",
-        "",
-        f"- Design: {study.design}",
-        f"- Sample size (N): {sample_size(report)}",
-        f"- Population: {study.population_type}. {study.population_detail}",
-        f"- Follow-up and attrition: {study.follow_up or NOT_REPORTED}",
-        "",
-        "## Key metrics",
-        "",
-        *_table(metric_rows(report)),
-        "",
-        "## Recomputed from printed counts",
-        "",
-        *(_table(recomputed) if recomputed else [NO_COUNTS]),
-        "",
-        "## Methodological caveats",
-        "",
-        *(f"- {caveat}" for caveat in caveats(report)),
-        "",
-        "## Clinical takeaway",
-        "",
-        *(f"- {bullet}" for bullet in takeaways(report)),
-    ]
-    return "\n".join(lines)
+    blocks = [f"# {report.source.title}", *source_lines(report)]
+    for section in sections(report):
+        blocks.append(f"## {section.heading}")
+        if section.bullets:
+            blocks.append("\n".join(f"- {bullet}" for bullet in section.bullets))
+        if section.rows:
+            blocks.append("\n".join(_table(section.rows)))
+        if section.note:
+            blocks.append(section.note)
+    return "\n\n".join(blocks)
 
 
 def _table(rows: list[dict[str, str]]) -> list[str]:
@@ -220,10 +327,14 @@ def _table_line(cells) -> str:
 def _csv_row(report: Report) -> dict[str, str]:
     source, study = report.source, report.audit.study
     rows = metric_rows(report)
+    design = design_rows(report)
+    endpoints = endpoint_rows(report)
+    considerations = consideration_rows(report)
+    methods = method_rows(report)
     recomputed = recomputed_rows(report)
     checks = [
         sample_size(report),
-        *(row["Source check"] for row in rows),
+        *(row["Source check"] for row in rows + design + endpoints + considerations + methods),
         *(row["Check"] for row in recomputed),
     ]
     return {
@@ -237,6 +348,11 @@ def _csv_row(report: Report) -> dict[str, str]:
         "Population type": study.population_type,
         "Population detail": study.population_detail,
         "Follow-up and attrition": study.follow_up or NOT_REPORTED,
+        "Design details": "; ".join(_csv_checked(row, "Topic", "Detail") for row in design),
+        "Study endpoints": "; ".join(_csv_checked(row, "Role", "Endpoint") for row in endpoints),
+        "Statistical considerations": "; ".join(_csv_checked(row, "Topic", "Detail") for row in considerations),
+        "Statistical methods": "; ".join(_csv_checked(row, "What was analysed", "Statistical method") for row in methods)
+        or NO_METHODS,
         **{name: _csv_metric(rows, name) for name in METRIC_NAMES},
         "Recomputed from counts": "; ".join(_csv_recomputed(row) for row in recomputed) or NO_COUNTS,
         "Recomputed values that differ": str(sum(row["Check"] == DIFFERS for row in recomputed)),
@@ -256,6 +372,11 @@ def _csv_metric(rows: list[dict[str, str]], name: str) -> str:
             return row["Estimate"]
         cells.append(f"{row['Condition']}: {row['Estimate']} ({_csv_interval(row)})")
     return "; ".join(cells)
+
+
+def _csv_checked(row: dict[str, str], subject: str, finding: str) -> str:
+    flag = f" ({UNVERIFIED})" if row["Source check"] == UNVERIFIED else ""
+    return f"{row[subject]}: {row[finding]}{flag}"
 
 
 def _csv_recomputed(row: dict[str, str]) -> str:
